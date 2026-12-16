@@ -19,6 +19,7 @@ import {
   Chip
 } from '@mui/material';
 import { tokens, categoricalColor, monoNumber } from '../theme';
+import { modelChangeLines } from './modelChangeLines';
 
 // Define interfaces
 interface TrendPoint {
@@ -390,6 +391,7 @@ const MultiSourceTrendChart: React.FC<MultiSourceTrendChartProps> = ({
               animationEasing="linear"
             />
             <ReferenceLine y={0} stroke={tokens.inkMuted} strokeDasharray="3 3" />
+            {modelChangeLines(combinedData.map((d) => d.date))}
 
             {/* Render lines for each visible source */}
             {visibleSourceNames.map((sourceName) => {

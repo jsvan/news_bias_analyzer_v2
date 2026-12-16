@@ -19,6 +19,7 @@ import {
   Paper,
 } from '@mui/material';
 import { tokens, monoNumber } from '../theme';
+import { modelChangeLines } from './modelChangeLines';
 
 // Define interfaces
 interface TrendPoint {
@@ -160,6 +161,7 @@ const EntityTrendChart: React.FC<EntityTrendChartProps> = ({
             <Tooltip content={<CustomTooltip />} />
             <Legend wrapperStyle={{ fontSize: 12, color: tokens.inkMuted }} />
             <ReferenceLine y={0} stroke={tokens.inkMuted} strokeDasharray="3 3" />
+            {modelChangeLines(data.map((d) => d.date))}
 
             {(dimension === 'both' || dimension === 'power') && (
               <Line
