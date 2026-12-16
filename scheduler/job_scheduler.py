@@ -352,6 +352,24 @@ def run_drift_detection():
     Runs after run_mv_refresh for the same reason as run_entity_embeddings - depends
     on mv_source_entity_week reflecting the latest data and canonical entity ids.
     """
+    # One-shot skip: if logs/SKIP_DRIFT_ONCE exists (host path
+    # /srv/news_bias/logs - not batches/, which the analyzer empties on every
+    # start), this run is skipped and the flag is consumed.
+    # The job deletes and recomputes every event, so a skipped run just leaves
+    # last week's events standing. First used for 2026-12-20, the run right
+    # after the gpt-5-nano -> Claude Haiku 5.5 instrument change, which would
+    # have flagged the model switch itself as drift.
+    skip_flag = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "logs", "SKIP_DRIFT_ONCE")
+    if os.path.exists(skip_flag):
+        try:
+            reason = open(skip_flag).read().strip()
+            os.remove(skip_flag)
+        except OSError as e:
+            reason = f"(could not consume flag: {e})"
+        logger.info(f"Drift detection skipped this run via SKIP_DRIFT_ONCE: {reason}")
+        return
+
     logger.info("Starting drift detection job")
 
     try:
