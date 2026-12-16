@@ -25,3 +25,4 @@ aiohttp
 alembic
 scikit-learn
 schedule
+anthropic>=2.21,<3

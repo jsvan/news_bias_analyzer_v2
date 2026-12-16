@@ -41,6 +41,7 @@ from database.config import AnalysisConfig, LoggingConfig
 from analyzer.config import get_config
 from analyzer.prompts import ENTITY_SENTIMENT_PROMPT, ENTITY_SENTIMENT_SCHEMA
 from analyzer.openai_integration import sampling_params, OpenAIProcessor
+from analyzer import anthropic_batches
 from analyzer.hotelling_t2 import HotellingT2Calculator
 from analyzer.entity_resolution import (
     known_entity_shortlist, format_shortlist_block,
@@ -120,6 +121,11 @@ def setup_database() -> Session:
     session = Session()
     
     return session
+
+def analyzer_model() -> str:
+    """The model articles are analyzed with. ANALYZER_MODEL wins; OPENAI_MODEL
+    is the pre-2026-12-16 name. A claude-* model routes batches to Anthropic."""
+    return os.environ.get("ANALYZER_MODEL") or os.environ.get("OPENAI_MODEL", "gpt-5-nano")
 
 def make_openai_client() -> Optional[OpenAI]:
     """Create an OpenAI client from the environment, or None if no key."""
@@ -297,6 +303,11 @@ def prepare_batch_input(articles: List[NewsArticle], model: str,
         if inject_symbols:
             analysis_text += format_symbol_block(symbol_watchlist_hits(analysis_text))
 
+        if anthropic_batches.is_anthropic_model(model):
+            batch_lines.append(json.dumps(
+                anthropic_batches.build_request(custom_id, analysis_text, model)))
+            continue
+
         # Create batch request line. gpt-5-family models reject the temperature
         # param outright (every batch line would fail) - sampling_params knows
         # which knobs each model accepts.
@@ -468,12 +479,41 @@ def sanitize_numeric_value(value):
     
     return 0.0
 
-def process_batch_output(session: Session, output_content: str, article_lookup: Dict[str, NewsArticle], batch_id: str = "unknown"):
-    """Process batch output and update database. Idempotent: articles already
-    marked completed are skipped, so re-ingesting an output file is harmless."""
-    # Parse output file (one JSONL line per result)
-    results = [json.loads(line) for line in output_content.splitlines() if line.strip()]
-    
+def parse_openai_output(output_content: str) -> List[Dict[str, Any]]:
+    """Normalize an OpenAI batch output file (one JSONL line per request) into
+    {custom_id, content, error} dicts - the shape anthropic_batches.fetch_results
+    also produces, so process_batch_output serves both providers."""
+    out = []
+    for line in output_content.splitlines():
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        custom_id = r.get("custom_id")
+        if r.get("error"):
+            out.append({"custom_id": custom_id, "content": None, "error": str(r["error"])})
+            continue
+        response = r.get("response") or {}
+        if response.get("status_code") != 200:
+            out.append({"custom_id": custom_id, "content": None,
+                        "error": f"status_code={response.get('status_code')}"})
+            continue
+        choices = (response.get("body") or {}).get("choices") or []
+        if not choices:
+            out.append({"custom_id": custom_id, "content": None, "error": "no choices in response"})
+            continue
+        out.append({"custom_id": custom_id,
+                    "content": (choices[0].get("message") or {}).get("content") or "",
+                    "error": None})
+    return out
+
+def process_batch_output(session: Session, results: List[Dict[str, Any]], article_lookup: Dict[str, NewsArticle], batch_id: str = "unknown"):
+    """Process normalized batch results ({custom_id, content, error}) and update
+    the database. Idempotent: articles already marked completed are skipped, so
+    re-ingesting a batch is harmless."""
+
     processed_count = 0
     error_count = 0
     skipped_count = 0           # Already-completed articles (idempotent re-ingestion)
@@ -518,44 +558,10 @@ def process_batch_output(session: Session, output_content: str, article_lookup: 
             error_count += 1
             failed_article_ids.append(article.id)
             continue
-        
-        # Process successful result
-        response = result.get("response", {})
-        status_code = response.get("status_code")
-        
-        if status_code != 200:
-            logger.error(f"Error status for article {article.id}: {status_code}")
-            article.analysis_status = "failed"
-            error_count += 1
-            failed_article_ids.append(article.id)
-            continue
-        
-        # Extract response data
-        response_body = response.get("body", {})
-        if not response_body:
-            logger.error(f"Empty response body for article {article.id}")
-            article.analysis_status = "failed"
-            error_count += 1
-            failed_article_ids.append(article.id)
-            continue
-        
+
         try:
-            # Extract content from response
-            content = json.dumps(response_body)
-            analyzed_data = json.loads(content)
-            
-            # Extract choices/message/content which contains the actual analysis
-            choices = analyzed_data.get("choices", [])
-            if not choices:
-                logger.error(f"No choices in response for article {article.id}")
-                article.analysis_status = "failed"
-                error_count += 1
-                failed_article_ids.append(article.id)
-                continue
-            
-            message = choices[0].get("message", {})
-            content = message.get("content", "")
-            
+            content = result.get("content") or ""
+
             # Parse the content as JSON
             try:
                 analysis_result = json.loads(content)
@@ -754,12 +760,11 @@ def create_new_batch(session: Session) -> bool:
         logger.info(f"Maximum active batches ({MAX_ACTIVE_BATCHES}) reached. Cannot create new batch.")
         return False
 
-    client = make_openai_client()
+    model = analyzer_model()
+    use_anthropic = anthropic_batches.is_anthropic_model(model)
+    client = anthropic_batches.make_client() if use_anthropic else make_openai_client()
     if not client:
         return False
-
-    # Get OpenAI model from environment or default to gpt-5-nano
-    model = os.environ.get("OPENAI_MODEL", "gpt-5-nano")
 
     # Get unanalyzed articles
     articles = get_unanalyzed_articles(session)
@@ -787,7 +792,8 @@ def create_new_batch(session: Session) -> bool:
 
     # Daily spend cap (analyzer/config.py cost_limits, OPENAI_DAILY_LIMIT env
     # override). Checked before upload so nothing is spent past the cap.
-    est_cost = estimate_batch_cost_usd(len(batch_content.encode()), len(articles), model)
+    estimate = anthropic_batches.estimate_cost_usd if use_anthropic else estimate_batch_cost_usd
+    est_cost = estimate(len(batch_content.encode()), len(articles), model)
     daily_limit = float(get_config().get("openai.cost_limits.daily_limit_usd", 50.0))
     spent = today_estimated_spend(session)
     if spent + est_cost > daily_limit:
@@ -797,8 +803,18 @@ def create_new_batch(session: Session) -> bool:
                      f"exceeds the ${daily_limit:.2f} limit. Pausing submissions until midnight.")
         return False
 
-    # Small delay between submissions to avoid overwhelming OpenAI
+    # Small delay between submissions to avoid overwhelming the provider
     time.sleep(10)
+
+    if use_anthropic:
+        # Requests go inline - no file upload, nothing to clean up afterwards
+        requests = [json.loads(line) for line in batch_content.splitlines()]
+        batch_id, error_text = anthropic_batches.submit(client, requests)
+        if not batch_id:
+            _register_creation_failure(error_text or "batch creation failed")
+            return False
+        _track_submitted_batch(session, articles, batch_id, None, est_cost)
+        return True
 
     # Create local batch file
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -827,6 +843,15 @@ def create_new_batch(session: Session) -> bool:
         _register_creation_failure(error_text or "batch creation failed")
         return False
 
+    _track_submitted_batch(session, articles, batch_id, file_id, est_cost)
+
+    # The local input file has done its job - the content is on OpenAI now and
+    # rebuildable from the DB regardless
+    os.remove(batch_file_path)
+    return True
+
+def _track_submitted_batch(session: Session, articles: List[NewsArticle], batch_id: str,
+                           file_id: Optional[str], est_cost: float):
     # Backoff clears on successful INGESTION (ingest_batch_output), not here: a
     # submission can succeed and the batch still fail to run (Aug 27-Sep 2 2026
     # outage), and clearing on submission would defeat the escalation.
@@ -834,12 +859,13 @@ def create_new_batch(session: Session) -> bool:
     # Update article status (also increments analysis_attempts)
     update_articles_status(session, articles, "in_progress", batch_id)
 
-    # Track in the DB. No article-map sidecar file: each custom_id embeds its
-    # article id, so outputs are self-describing even after a restart.
+    # Track in the DB (openai_batches holds both providers' batches; the id
+    # prefix tells them apart). No article-map sidecar file: each custom_id
+    # embeds its article id, so outputs are self-describing even after a restart.
     session.add(OpenAIBatch(
         batch_id=batch_id,
         input_file_id=file_id,
-        status="validating",
+        status="validating" if file_id else "in_progress",
         article_count=len(articles),
         estimated_cost_usd=est_cost,
         submitted_at=datetime.now(),
@@ -847,27 +873,17 @@ def create_new_batch(session: Session) -> bool:
     session.commit()
     write_batches_mirror(session)
 
-    # The local input file has done its job - the content is on OpenAI now and
-    # rebuildable from the DB regardless
-    os.remove(batch_file_path)
-
     logger.info(f"Created new batch: {batch_id} ({len(articles)} articles, est ~${est_cost:.2f})")
-    return True
 
-def build_article_lookup_from_output(session: Session, output_content: str) -> Dict[str, NewsArticle]:
-    """Rebuild the custom_id -> article mapping from a batch output file.
+def build_article_lookup_from_output(session: Session, results: List[Dict[str, Any]]) -> Dict[str, NewsArticle]:
+    """Rebuild the custom_id -> article mapping from normalized batch results.
 
     custom_ids are 'article_<id>', so outputs are self-describing. No local
     sidecar file involved, which is what lets reconciliation ingest batches
     submitted by a previous container."""
     lookup = {}
-    for line in output_content.splitlines():
-        if not line.strip():
-            continue
-        try:
-            custom_id = json.loads(line).get("custom_id") or ""
-        except json.JSONDecodeError:
-            continue
+    for result in results:
+        custom_id = result.get("custom_id") or ""
         if not custom_id.startswith("article_") or custom_id in lookup:
             continue
         article = session.query(NewsArticle).get(custom_id[len("article_"):])
@@ -888,12 +904,24 @@ def ingest_batch_output(session: Session, client: OpenAI, row: OpenAIBatch) -> b
     if not output_content:
         return False
 
-    article_lookup = build_article_lookup_from_output(session, output_content)
-    processed_count, error_count = process_batch_output(session, output_content, article_lookup, row.batch_id)
+    _ingest_results(session, row, parse_openai_output(output_content))
+
+    # OpenAI storage hygiene: inputs rebuild from our DB, outputs are ingested -
+    # leaving them accumulates hundreds of MB of dead files on the account
+    delete_remote_file(client, row.input_file_id)
+    delete_remote_file(client, row.output_file_id)
+    return True
+
+def _ingest_results(session: Session, row: OpenAIBatch, results: List[Dict[str, Any]]):
+    """Provider-neutral tail of ingestion: write results, sweep leftovers,
+    resolve the ledger row."""
+    article_lookup = build_article_lookup_from_output(session, results)
+    processed_count, error_count = process_batch_output(session, results, article_lookup, row.batch_id)
     logger.info(f"Processed batch {row.batch_id}: {processed_count} articles, {error_count} errors")
 
-    # Articles the output never mentioned (request-level errors land in the
-    # error file, not the output) would sit in_progress forever - requeue them
+    # Articles the output never mentioned (OpenAI request-level errors land in
+    # the error file; Anthropic expired/canceled requests) would sit
+    # in_progress forever - requeue them
     reset_failed_articles(session, row.batch_id)
 
     row.status = "completed"
@@ -901,13 +929,34 @@ def ingest_batch_output(session: Session, client: OpenAI, row: OpenAIBatch) -> b
     row.collected = True
     session.commit()
 
-    # A batch made it through OpenAI end-to-end - the pipeline is healthy again
-    _reset_creation_backoff()
+    # A batch made it through end-to-end - the pipeline is healthy again
+    if processed_count:
+        _reset_creation_backoff()
 
-    # OpenAI storage hygiene: inputs rebuild from our DB, outputs are ingested -
-    # leaving them accumulates hundreds of MB of dead files on the account
-    delete_remote_file(client, row.input_file_id)
-    delete_remote_file(client, row.output_file_id)
+def ingest_anthropic_batch(session: Session, client, row: OpenAIBatch, counts: Dict[str, Any],
+                           apply_backoff: bool = True) -> bool:
+    """Resolve an ended Anthropic batch.
+
+    Anthropic batches always 'end'; failures are per request. If not a single
+    request succeeded, the batch is treated like an OpenAI 'failed' batch: the
+    attempt is refunded (errored requests are not billed) and submissions back
+    off - otherwise a retired model or an empty credit balance would burn every
+    article's MAX_ANALYSIS_ATTEMPTS in a few hours, which is what the
+    2026-12-12 gpt-5-nano retirement would have done without the refund."""
+    if counts["succeeded"] == 0:
+        detail = anthropic_batches.first_error(client, row.batch_id)
+        logger.warning(f"Batch {row.batch_id} ended with no successful requests "
+                       f"({detail or 'no error detail'}). Requeuing its articles...")
+        row.status = "failed"
+        row.error = f"failed: {detail}" if detail else "failed"
+        row.collected = True
+        reset_failed_articles(session, row.batch_id, refund_attempt=True)
+        session.commit()
+        if apply_backoff:
+            _register_creation_failure(f"batch {row.batch_id} failed" + (f" - {detail}" if detail else ""))
+        return False
+
+    _ingest_results(session, row, anthropic_batches.fetch_results(client, row.batch_id))
     return True
 
 def check_active_batches(session: Session):
@@ -917,12 +966,38 @@ def check_active_batches(session: Session):
     if not batches:
         logger.info("No active batches to check")
     else:
-        client = make_openai_client()
-        if not client:
-            return
+        clients = {}
+
+        def client_for(anthropic_row: bool):
+            key = "anthropic" if anthropic_row else "openai"
+            if key not in clients:
+                clients[key] = anthropic_batches.make_client() if anthropic_row else make_openai_client()
+            return clients[key]
 
         for row in batches:
             batch_id = row.batch_id  # row expires on rollback; keep the id for logging
+            is_anthropic = anthropic_batches.is_anthropic_batch(batch_id)
+            client = client_for(is_anthropic)
+            if not client:
+                continue
+
+            if is_anthropic:
+                counts = anthropic_batches.poll(client, batch_id)
+                if not counts:
+                    continue
+                if counts["status"] != "ended":
+                    row.status = "in_progress" if counts["status"] == "in_progress" else "cancelling"
+                    session.commit()
+                    continue
+                logger.info(f"Batch {batch_id} has ended ({counts['succeeded']} succeeded, "
+                            f"{counts['errored']} errored, {counts['expired']} expired). Processing results...")
+                try:
+                    ingest_anthropic_batch(session, client, row, counts)
+                except Exception as e:
+                    session.rollback()
+                    logger.error(f"Error processing batch {batch_id}: {e}", exc_info=True)
+                continue
+
             batch_status = check_batch_status(client, batch_id)
 
             if not batch_status:
@@ -1034,6 +1109,39 @@ def reconcile_with_openai(session: Session, client: OpenAI):
             session.commit()
 
     logger.info(f"Reconciliation: {adopted} in-flight batches adopted, {ingested} completed batches ingested")
+
+def reconcile_with_anthropic(session: Session, client):
+    """Anthropic counterpart of reconcile_with_openai. The batch list is
+    org-wide: if the key's workspace also runs other projects' batches, those
+    get adopted too, but their custom_ids match no article so ingestion writes
+    nothing (and no backoff is applied from reconciliation). A dedicated
+    workspace for this key keeps the ledger clean."""
+    known = {batch_id for (batch_id,) in session.query(OpenAIBatch.batch_id).all()}
+    cutoff = datetime.now().astimezone() - timedelta(hours=RECONCILE_WINDOW_HOURS)
+
+    adopted = ingested = 0
+    for rb in anthropic_batches.list_recent(client, cutoff):
+        if rb.id in known:
+            continue
+        created = rb.created_at.astimezone().replace(tzinfo=None)  # ledger stores local naive
+        row = OpenAIBatch(batch_id=rb.id, status="in_progress", submitted_at=created)
+        session.add(row)
+        session.commit()
+        if rb.processing_status != "ended":
+            adopted += 1
+            logger.info(f"Adopted in-flight batch {rb.id} (status={rb.processing_status}) from Anthropic")
+            continue
+        counts = anthropic_batches.poll(client, rb.id)
+        if not counts:
+            continue
+        try:
+            if ingest_anthropic_batch(session, client, row, counts, apply_backoff=False):
+                ingested += 1
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Error ingesting batch {rb.id} during reconciliation: {e}", exc_info=True)
+
+    logger.info(f"Anthropic reconciliation: {adopted} in-flight batches adopted, {ingested} ended batches ingested")
 
 def reset_orphaned_in_progress_articles(session: Session):
     """Requeue in_progress articles whose batch is no longer tracked.
@@ -1187,9 +1295,14 @@ def run_analyzer(daemon_mode=False):
         # submitted by a previous container are adopted and their paid-for
         # results collected, not orphaned and re-bought
         logger.info("=== Starting batch analyzer reconciliation ===")
-        client = make_openai_client()
-        if client:
-            reconcile_with_openai(session, client)
+        if anthropic_batches.is_anthropic_model(analyzer_model()):
+            client = anthropic_batches.make_client()
+            if client:
+                reconcile_with_anthropic(session, client)
+        else:
+            client = make_openai_client()
+            if client:
+                reconcile_with_openai(session, client)
         reset_orphaned_in_progress_articles(session)
         clear_batches_directory()
         write_batches_mirror(session)
