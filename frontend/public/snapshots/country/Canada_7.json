@@ -1,1 +1,1 @@
-{"country":"Canada","entities":[],"available_newspapers":["National Post","Globe and Mail"],"time_period_days":7}
+{"country":"Canada","entities":[{"entity_name":"Canada","entity_type":"country","mention_count":7,"avg_power_score":0.0714,"avg_moral_score":0.2143,"newspapers":{"National Post":[{"date":"2026-12-18","power_score":0.0595,"moral_score":0.2619,"mention_count":2},{"date":"2026-12-19","power_score":0.081,"moral_score":0.1762,"mention_count":5}]}}],"available_newspapers":["National Post","Globe and Mail"],"time_period_days":7}
